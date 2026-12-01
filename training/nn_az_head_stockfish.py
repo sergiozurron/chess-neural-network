@@ -1,8 +1,6 @@
 import argparse
-import math
 import chess
 import os
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -189,14 +187,69 @@ def select_move(board: chess.Board, model: ChessNet, device: torch.device, tempe
     return legal_moves[chosen_idx]
 
 
-# ============== TRAIN AGAINST STOCKFISH (DUEL TRAINING) ==============
+# ============== STOCKFISH LABELS ==============
+def stockfish_best_move(stockfish, board: chess.Board, sf_max_time):
+    """Best legal move for the side to move, or None if Stockfish has none."""
+    stockfish.set_fen_position(board.fen())
+    if sf_max_time is None:
+        uci = stockfish.get_best_move()
+    else:
+        uci = stockfish.get_best_move_time(sf_max_time)
+    if not uci:
+        return None
+    try:
+        move = chess.Move.from_uci(uci)
+    except ValueError:
+        return None
+    if move not in board.legal_moves:
+        return None
+    return move
+
+
+def greedy_legal_agreement(model, states, target_indices, legal_indices):
+    """Fraction of positions where the greedy legal move matches the target.
+
+    Uses eval mode so BatchNorm uses running stats. Leaves the model in eval.
+    """
+    model.eval()
+    matches = 0
+    with torch.no_grad():
+        logits = model(states)
+        for i, legal in enumerate(legal_indices):
+            legal_t = torch.tensor(legal, device=logits.device, dtype=torch.long)
+            chosen = int(legal_t[torch.argmax(logits[i, legal_t])].item())
+            if chosen == target_indices[i]:
+                matches += 1
+    if not target_indices:
+        return 0.0
+    return matches / len(target_indices)
+
+
+def game_result(board: chess.Board):
+    """1 if White won, -1 if Black won, 0 for a draw, or 'unfinished'."""
+    outcome = board.outcome(claim_draw=True)
+    if outcome is None:
+        return "unfinished"
+    if outcome.winner == chess.WHITE:
+        return 1
+    if outcome.winner == chess.BLACK:
+        return -1
+    return 0
+
+
+# ============== TRAIN ON STOCKFISH MOVES ==============
 def train_against_stockfish(model_black: ChessNet,
-                       stockfish: Stockfish, 
+                       stockfish: Stockfish,
                        device: torch.device,
                        num_epochs=50,
                        lr=0.001,
                        sf_max_time=None):
-    """Train two separate networks by letting them play against each other."""
+    """Fit the policy to Stockfish with one game and one Adam step per epoch.
+
+    White plays Stockfish's move. Black plays a sample from the network, so
+    later games visit positions the net actually reaches. The cross-entropy
+    target at every position is Stockfish's best move for the side to move.
+    """
     model_black = model_black.to(device)
 
     opt_black = optim.Adam(model_black.parameters(), lr=lr)
@@ -207,115 +260,70 @@ def train_against_stockfish(model_black: ChessNet,
 
     for epoch in range(num_epochs):
         start_time = time.time()
-
-        # ============== SELF-PLAY GAME ==============
         board = chess.Board()
+        states = []
+        targets = []
+        legal_indices = []
+        sf_time = 0.0
 
-        b_states, b_actions_logits, b_moves, b_legal_moves, b_rewards = [], [], [], [], []
-
+        # Samples use running BatchNorm stats and do not keep a graph.
+        model_black.eval()
         while not board.is_game_over():
+            query_start = time.time()
+            sf_move = stockfish_best_move(stockfish, board, sf_max_time)
+            sf_time += time.time() - query_start
+            if sf_move is None:
+                break
+
+            states.append(state_to_tensor(board))
+            targets.append(move_to_index(sf_move))
+            legal_indices.append([move_to_index(m) for m in board.legal_moves])
+
             if board.turn == chess.WHITE:
-                # Stockfish move (White)
-                stockfish.set_fen_position(board.fen())
-                if sf_max_time is None:
-                    sf_move = stockfish.get_best_move()
-                else:
-                    sf_move = stockfish.get_best_move_time(sf_max_time)
-                sf_time = time.time() - start_time
-                move = chess.Move.from_uci(sf_move)
+                move = sf_move
             else:
-                # ============== PURE NN MOVE SELECTION ==============
-                tensor = state_to_tensor(board).unsqueeze(0).to(device)
-
-                logits = model_black(tensor)               # [1, 4672]
-
-                # All legal moves (underpromotions now supported)
-                legal_moves = []
-                legal_indices = []
-                for move in list(board.legal_moves):
-                    legal_moves.append(move)
-                    legal_indices.append(move_to_index(move))
-
-                if not legal_moves:
-                    break
-
-                legal_logits = logits[0][legal_indices]
-                probs = F.softmax(legal_logits, dim=0)
-
-                # Sample from policy
-                chosen_idx = torch.multinomial(probs, 1).item()
-                move = legal_moves[chosen_idx]
-
+                move = select_move(board, model_black, device, temperature=1.0)
                 if move is None:
                     break
-
-                state_tensor = state_to_tensor(board).unsqueeze(0).to(device)
-                # action_idx no longer needed (policy index is now computed on-the-fly)
-
-                b_states.append(state_tensor)
-                b_moves.append(move)
-                b_legal_moves.append(list(board.legal_moves))
-                b_actions_logits.append(logits)
-
             board.push(move)
 
-        outcome = board.outcome(claim_draw=True)
-        
-        if outcome.winner == chess.WHITE:
-            result = 1  # White wins
-            # Reward per move for each player
-            b_rewards = [-math.exp(i - len(b_moves) + 1) for i in range(len(b_moves))]  # Exponential decay
-        elif outcome.winner == chess.BLACK:
-            result = -1 # Black wins
-            # Reward per move for each player
-            b_rewards = [0.0] * len(b_moves)  # No decay for winner
+        result = game_result(board)
+
+        if states:
+            state_batch = torch.stack(states).to(device)
+            agreement = greedy_legal_agreement(
+                model_black, state_batch, targets, legal_indices
+            )
+            target_batch = torch.tensor(targets, dtype=torch.long, device=device)
+            model_black.train()
+            opt_black.zero_grad()
+            logits = model_black(state_batch)
+            loss = F.cross_entropy(logits, target_batch)
+            loss.backward()
+            opt_black.step()
+            loss_text = f"{loss.item():.4f}"
+            agree_text = f"{agreement:.3f}"
         else:
-            result = 0  # Draw
-            # Reward per move for each player
-            b_rewards = [-math.exp(i - len(b_moves) + 1) for i in range(len(b_moves))]  # Exponential decay
-
-        opt_black.zero_grad()
-        total_loss_black = 0.0
-        for i in range(len(b_rewards)):
-            move_rep_prob = 1.0 + b_rewards[i]
-            played = b_moves[i]
-            legal_list = b_legal_moves[i]
-            alt_prob = (1.0 - move_rep_prob) / len(legal_list) if len(legal_list) > 0 else 0.0
-            moves_prob_dist = {lm: alt_prob for lm in legal_list}
-
-            if move_rep_prob > 0.0:
-                if played in moves_prob_dist:
-                    moves_prob_dist[played] += move_rep_prob
-                else:
-                    moves_prob_dist[played] = move_rep_prob
-
-            keys = list(moves_prob_dist.keys())
-            probs = list(moves_prob_dist.values())
-            selected_move = np.random.choice(keys, p=probs)
-
-            b_loss = F.cross_entropy(b_actions_logits[i][0].unsqueeze(0), torch.tensor([move_to_index(selected_move)], device=device))
-            total_loss_black += b_loss.item()
-
-            b_loss.backward()
-
-        opt_black.step()
-        b_loss = torch.tensor(total_loss_black / len(b_states))
+            loss_text = "n/a"
+            agree_text = "n/a"
 
         elapsed = time.time() - start_time
         print(board)
         print(f"Epoch {epoch+1}/{num_epochs} | "
               f"Result: {result} | "
               f"Fullmoves: {board.fullmove_number} | "
-              f"B-loss: {b_loss.item():.4f} | "
+              f"Loss: {loss_text} | "
+              f"Agree: {agree_text} | "
               f"SF time: {sf_time:.1f}s | "
               f"Time: {elapsed:.1f}s")
 
-    print("Duel training finished!")
+    print("Training finished!")
     return model_black, device
 
 
 # ============== PLAY AGAINST THE ENGINE (CONSOLE) ==============
 def play_against_engine(model, device):
+    model.eval()
     board = chess.Board()
     print("\n=== Play against the neural network! ===")
     print("Enter moves in UCI format (e.g. e2e4). Type 'quit' to exit.\n")
@@ -399,7 +407,8 @@ if __name__ == "__main__":
         stockfish,
         device=device,
         num_epochs=num_epochs,
-        lr=learning_rate
+        lr=learning_rate,
+        sf_max_time=sf_max_time,
     )
 
     # 2. Save model
