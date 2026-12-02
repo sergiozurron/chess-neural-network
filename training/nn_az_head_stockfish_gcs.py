@@ -79,6 +79,7 @@ def main(argv=None):
     parser.add_argument("--replay-size", type=int, default=65536, help="Labeled positions kept for replay")
     parser.add_argument("--batch-size", type=int, default=64, help="Minibatch size for replay updates")
     parser.add_argument("--updates-per-epoch", type=int, default=32, help="Adam steps on the replay buffer each epoch")
+    parser.add_argument("--stockfish-path", type=str, default="stockfish-windows-x86-64-universal", help="Path to the Stockfish binary")
     parser.add_argument("--play", action="store_true", help="Play against the trained model after training")
     args = parser.parse_args(argv)
 
@@ -92,8 +93,12 @@ def main(argv=None):
         black_model.load_state_dict(state)
         print(f"Loaded black model checkpoint from {ckpt_uri}")
 
+    def on_epoch_end(model, epoch):
+        save_checkpoint(model.state_dict(), args.save_dir, client)
+        print(f"Saved epoch {epoch + 1} to {ckpt_uri}")
+
     stockfish = Stockfish(
-        path="stockfish-windows-x86-64-universal",
+        path=args.stockfish_path,
         depth=6,
         parameters={
             "Threads": 4,
@@ -117,6 +122,7 @@ def main(argv=None):
         replay_size=args.replay_size,
         batch_size=args.batch_size,
         updates_per_epoch=args.updates_per_epoch,
+        on_epoch_end=on_epoch_end,
     )
 
     save_checkpoint(black_model.state_dict(), args.save_dir, client)

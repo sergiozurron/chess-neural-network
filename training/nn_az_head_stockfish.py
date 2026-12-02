@@ -413,7 +413,8 @@ def train_against_stockfish(model_black: ChessNet,
                        replay_size=65536,
                        batch_size=64,
                        updates_per_epoch=32,
-                       max_plies=80):
+                       max_plies=80,
+                       on_epoch_end=None):
     """Fit the policy to Stockfish labels drawn from a replay buffer.
 
     Each epoch adds a few games. Random opening plies and Black's exploration
@@ -451,7 +452,7 @@ def train_against_stockfish(model_black: ChessNet,
         agree_text = "n/a" if agreement is None else f"{agreement:.3f}"
 
         elapsed = time.time() - start_time
-        print(last_board)
+        
         print(f"Epoch {epoch+1}/{num_epochs} | "
               f"Result: {result} | "
               f"Fullmoves: {last_board.fullmove_number} | "
@@ -460,6 +461,8 @@ def train_against_stockfish(model_black: ChessNet,
               f"Agree: {agree_text} | "
               f"SF time: {sf_time:.1f}s | "
               f"Time: {elapsed:.1f}s")
+        if on_epoch_end is not None:
+            on_epoch_end(model_black, epoch)
 
     print("Training finished!")
     return model_black, device
